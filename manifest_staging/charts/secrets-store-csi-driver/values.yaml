@@ -58,6 +58,13 @@ linux:
         cpu: 10m
         memory: 20Mi
     logVerbosity: 5
+    livenessProbe:
+      enabled: true
+      port: 9809
+      initialDelaySeconds: 30
+      timeoutSeconds: 10
+      periodSeconds: 15
+      failureThreshold: 5
 
   livenessProbeImage:
     repository: registry.k8s.io/sig-storage/livenessprobe
@@ -149,6 +156,13 @@ windows:
         cpu: 100m
         memory: 100Mi
     logVerbosity: 5
+    livenessProbe:
+      enabled: true
+      port: 9809
+      initialDelaySeconds: 30
+      timeoutSeconds: 10
+      periodSeconds: 15
+      failureThreshold: 5
 
   livenessProbeImage:
     repository: registry.k8s.io/sig-storage/livenessprobe
