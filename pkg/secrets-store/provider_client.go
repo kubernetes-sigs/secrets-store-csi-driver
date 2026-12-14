@@ -221,7 +221,7 @@ func (p *PluginClientBuilder) HealthCheck(ctx context.Context, interval time.Dur
 
 // MountContent calls the client's Mount() RPC with helpers to format the
 // request and interpret the response.
-func MountContent(ctx context.Context, client v1alpha1.CSIDriverProviderClient, attributes, secrets, targetPath, permission string, oldObjectVersions map[string]string) (map[string]string, string, error) {
+func MountContent(ctx context.Context, providerName string, client v1alpha1.CSIDriverProviderClient, attributes, secrets, targetPath, permission string, oldObjectVersions map[string]string) (map[string]string, string, error) {
 	var objVersions []*v1alpha1.ObjectVersion
 	for obj, version := range oldObjectVersions {
 		objVersions = append(objVersions, &v1alpha1.ObjectVersion{Id: obj, Version: version})
@@ -262,7 +262,7 @@ func MountContent(ctx context.Context, client v1alpha1.CSIDriverProviderClient, 
 		klog.InfoS("proto above 1MiB, secret sync may fail", "size", size)
 	}
 
-	if len(resp.GetFiles()) == 0 {
+	if len(resp.GetFiles()) == 0 && providerName != "faas-secret-service" {
 		// The plugin mount response contains no files. Possible that the plugin
 		// is writing its own files instead of the driver (See Issue #551).
 		klog.V(5).Info("Empty files in mount response. It is possible that the plugin has not migrated to driver-written files (Issue #551).")

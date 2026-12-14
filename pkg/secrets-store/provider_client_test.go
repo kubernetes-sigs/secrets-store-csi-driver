@@ -195,7 +195,7 @@ func TestMountContent(t *testing.T) {
 				t.Fatalf("expected err to be nil, got: %+v", err)
 			}
 
-			objectVersions, _, err := MountContent(context.TODO(), client, "{}", "{}", targetPath, test.permission, nil)
+			objectVersions, _, err := MountContent(context.TODO(), "provider1", client, "{}", "{}", targetPath, test.permission, nil)
 			if err != nil {
 				t.Errorf("expected err to be nil, got: %+v", err)
 			}
@@ -221,6 +221,54 @@ func TestMountContent(t *testing.T) {
 				t.Errorf("MountContent() file mismatch (-want +got):\n%s", diff)
 			}
 		})
+	}
+}
+
+func TestMountContent_EmptyFilesDeletesStaleFilesForFaaSProvider(t *testing.T) {
+	targetPath, err := os.MkdirTemp("", "faas-secret")
+	if err != nil {
+		t.Fatalf("unable to create target path: %v", err)
+	}
+	defer os.RemoveAll(targetPath)
+
+	if err := fileutil.WritePayloads(targetPath, []*v1alpha1.File{
+		{Path: "foo", Mode: 0600, Contents: []byte("old")},
+	}); err != nil {
+		t.Fatalf("unable to create stale file: %v", err)
+	}
+
+	socketPath, err := os.MkdirTemp("", "faas-provider")
+	if err != nil {
+		t.Fatalf("unable to create socket path: %v", err)
+	}
+	defer os.RemoveAll(socketPath)
+
+	pool := NewPluginClientBuilder([]string{socketPath})
+	defer pool.Cleanup()
+
+	server, cleanup := fakeServer(t, socketPath, "faas-secret-service")
+	defer cleanup()
+	server.SetObjects(map[string]string{"secret/foo": "not-found"})
+	if err := server.Start(); err != nil {
+		t.Fatalf("unable to start server: %v", err)
+	}
+
+	client, err := pool.Get(context.Background(), "faas-secret-service")
+	if err != nil {
+		t.Fatalf("expected err to be nil, got: %+v", err)
+	}
+
+	objectVersions, _, err := MountContent(context.Background(), "faas-secret-service", client, "{}", "{}", targetPath, "600", nil)
+	if err != nil {
+		t.Fatalf("expected err to be nil, got: %+v", err)
+	}
+	if expected := map[string]string{"secret/foo": "not-found"}; !reflect.DeepEqual(expected, objectVersions) {
+		t.Fatalf("expected object versions %v, got %+v", expected, objectVersions)
+	}
+	if paths, err := fileutil.GetMountedFiles(targetPath); err != nil {
+		t.Fatalf("unable to read mounted files: %v", err)
+	} else if len(paths) != 0 {
+		t.Fatalf("expected stale files to be deleted, got %v", paths)
 	}
 }
 
@@ -253,7 +301,7 @@ func TestMountContent_TooLarge(t *testing.T) {
 	}
 
 	// rpc error: code = ResourceExhausted desc = grpc: received message larger than max (28 vs. 5)
-	_, errorCode, err := MountContent(context.TODO(), client, "{}", "{}", targetPath, "777", nil)
+	_, errorCode, err := MountContent(context.TODO(), "provider1", client, "{}", "{}", targetPath, "777", nil)
 	if err == nil {
 		t.Errorf("expected err to be not nil")
 	}
@@ -347,7 +395,7 @@ func TestMountContentError(t *testing.T) {
 				t.Fatalf("expected err to be nil, got: %+v", err)
 			}
 
-			objectVersions, errorCode, err := MountContent(context.TODO(), client, test.attributes, test.secrets, test.targetPath, test.permission, nil)
+			objectVersions, errorCode, err := MountContent(context.TODO(), "provider1", client, test.attributes, test.secrets, test.targetPath, test.permission, nil)
 			if err == nil {
 				t.Errorf("expected err to be not nil")
 			}
