@@ -127,20 +127,6 @@ func (ns *nodeServer) NodePublishVolume(ctx context.Context, req *csi.NodePublis
 	podNamespace = attrib[csiPodNamespace]
 	podUID = attrib[csiPodUID]
 
-	if rotationEnabled {
-		lastModificationTime, err := ns.getLastUpdateTime(targetPath)
-		if err != nil {
-			// targetPath not existing is expected on first mount; only log unexpected errors.
-			if !os.IsNotExist(err) {
-				klog.InfoS("could not find last modification time for targetpath", "targetPath", targetPath, "err", err)
-			}
-		} else if startTime.Before(lastModificationTime.Add(ns.rotationConfig.rotationCacheDuration)) {
-			// if next rotation is not yet due, then skip the mount operation
-			skipped = true
-			return &csi.NodePublishVolumeResponse{}, nil
-		}
-	}
-
 	mounted, hasContent, err = ns.ensureMountPoint(targetPath)
 	if err != nil {
 		// kubelet will not create the CSI NodePublishVolume target directory in 1.20+, in accordance with the CSI specification.
@@ -156,6 +142,18 @@ func (ns *nodeServer) NodePublishVolume(ctx context.Context, req *csi.NodePublis
 	}
 	// If it is mounted, it means this is not the first time mount request for this path.
 	isRemountRequest = mounted
+
+	// A failed first publish can leave a recently created directory behind.
+	// Only a populated mount can be reused within the rotation interval.
+	if rotationEnabled && mounted && hasContent {
+		lastModificationTime, err := ns.getLastUpdateTime(targetPath)
+		if err != nil {
+			klog.InfoS("could not find last modification time for targetpath", "targetPath", targetPath, "err", err)
+		} else if startTime.Before(lastModificationTime.Add(ns.rotationConfig.rotationCacheDuration)) {
+			skipped = true
+			return &csi.NodePublishVolumeResponse{}, nil
+		}
+	}
 
 	// If rotation is not enabled, don't remount the already mounted secrets.
 	if !rotationEnabled && mounted && hasContent {
