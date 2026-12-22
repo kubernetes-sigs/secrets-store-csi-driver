@@ -26,6 +26,7 @@ import (
 	secretsstorev1 "sigs.k8s.io/secrets-store-csi-driver/apis/v1"
 	"sigs.k8s.io/secrets-store-csi-driver/pkg/secrets-store/mocks"
 	providerfake "sigs.k8s.io/secrets-store-csi-driver/provider/fake"
+	"sigs.k8s.io/secrets-store-csi-driver/provider/v1alpha1"
 
 	"github.com/container-storage-interface/spec/lib/go/csi"
 	"google.golang.org/grpc/codes"
@@ -40,7 +41,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 )
 
-func testNodeServer(t *testing.T, client client.Client, reporter StatsReporter, rotationConfig *rotationConfig) (*nodeServer, error) {
+func testNodeServer(t *testing.T, client client.Client, reporter StatsReporter, rotationConfig *rotationConfig, files ...*v1alpha1.File) (*nodeServer, error) {
 	t.Helper()
 
 	// Create a mock provider named "provider1".
@@ -50,6 +51,7 @@ func testNodeServer(t *testing.T, client client.Client, reporter StatsReporter, 
 		t.Fatalf("unexpected mock provider failure: %v", err)
 	}
 	server.SetObjects(map[string]string{"secret/object1": "v2"})
+	server.SetFiles(files)
 	if err := server.Start(); err != nil {
 		t.Fatalf("unexpected mock provider start failure: %v", err)
 	}
@@ -449,6 +451,71 @@ func TestNodePublishVolume_RotationCacheRequiresPopulatedMount(t *testing.T) {
 	}
 	if _, err := ns.NodePublishVolume(context.TODO(), req); err != nil {
 		t.Fatalf("expected a populated mount to skip republish within the interval: %v", err)
+	}
+}
+
+func TestNodePublishVolume_RotationCacheExpired(t *testing.T) {
+	s := runtime.NewScheme()
+	if err := secretsstorev1.AddToScheme(s); err != nil {
+		t.Fatal(err)
+	}
+	spc := &secretsstorev1.SecretProviderClass{
+		ObjectMeta: metav1.ObjectMeta{Name: "provider1", Namespace: "default"},
+		Spec: secretsstorev1.SecretProviderClassSpec{
+			Provider:   "provider1",
+			Parameters: map[string]string{"parameter1": "value1"},
+		},
+	}
+	c := fake.NewClientBuilder().WithScheme(s).WithObjects(spc).Build()
+	ns, err := testNodeServer(t, c, mocks.NewFakeReporter(), newRotationConfig(true, time.Minute),
+		&v1alpha1.File{Path: "object1", Mode: 0600, Contents: []byte("fetched")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(ns.providerClients.Cleanup)
+
+	target := targetPath(t)
+	if err := ns.mounter.Mount("tmpfs", target, "tmpfs", nil); err != nil {
+		t.Fatal(err)
+	}
+	object := filepath.Join(target, "object1")
+	if err := os.WriteFile(object, []byte("cached"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	// Age the populated mount past the rotation interval without sleeping.
+	modTime := time.Now().Add(-2 * time.Minute)
+	if err := os.Chtimes(target, modTime, modTime); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err = ns.NodePublishVolume(context.TODO(), &csi.NodePublishVolumeRequest{
+		VolumeCapability: &csi.VolumeCapability{},
+		VolumeId:         "testvolid",
+		TargetPath:       target,
+		VolumeContext: map[string]string{
+			secretProviderClassField: spc.Name,
+			csiPodName:               "pod1",
+			csiPodNamespace:          spc.Namespace,
+			csiPodUID:                "poduid1",
+		},
+		Readonly: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(object)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != "fetched" {
+		t.Errorf("expected refreshed content after cache expiry, got %q", got)
+	}
+	mounts, err := ns.mounter.List()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(mounts) != 1 {
+		t.Errorf("expected one mount after rotation, got %d", len(mounts))
 	}
 }
 
