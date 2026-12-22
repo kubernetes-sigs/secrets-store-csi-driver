@@ -26,6 +26,7 @@ import (
 	secretsstorev1 "sigs.k8s.io/secrets-store-csi-driver/apis/v1"
 	"sigs.k8s.io/secrets-store-csi-driver/pkg/secrets-store/mocks"
 	providerfake "sigs.k8s.io/secrets-store-csi-driver/provider/fake"
+	"sigs.k8s.io/secrets-store-csi-driver/provider/v1alpha1"
 
 	"github.com/container-storage-interface/spec/lib/go/csi"
 	"google.golang.org/grpc/codes"
@@ -336,7 +337,7 @@ func TestNodePublishVolume(t *testing.T) {
 			},
 		},
 		{
-			name: "volume mount with rotation but skipped",
+			name: "volume mount with rotation within cache duration",
 			nodePublishVolReq: &csi.NodePublishVolumeRequest{
 				VolumeCapability: &csi.VolumeCapability{},
 				VolumeId:         "testvolid1",
@@ -406,14 +407,130 @@ func TestNodePublishVolume(t *testing.T) {
 				if err != nil {
 					t.Fatalf("expected err to be nil, got: %v", err)
 				}
+				// The target path is created before the first request but is not
+				// mounted, so the first request must mount it even when rotation
+				// is enabled and the cache duration has not passed yet.
 				expectedMounts := 1
-				if ns.rotationConfig.enabled && ns.rotationConfig.rotationCacheDuration > 0 {
-					// If due to rotation interval, NodePublishVolume has skipped, there should not be any mount operation
-					expectedMounts = 0
-				}
 				if len(mnts) != expectedMounts {
 					t.Errorf("[Number of mounts] want : %d, got mount: %d", expectedMounts, len(mnts))
 				}
+			}
+		})
+	}
+}
+
+func TestNodePublishVolume_RotationCacheDuration(t *testing.T) {
+	tests := []struct {
+		name         string
+		mounted      bool
+		content      string
+		lastModified time.Duration
+		want         string
+	}{
+		{
+			// A failed first mount is rolled back by unmounting, which leaves
+			// the target directory behind with a recent modification time.
+			name:    "unmounted target within cache duration is mounted",
+			mounted: false,
+			want:    "fetched",
+		},
+		{
+			name:    "mounted target without content within cache duration is populated",
+			mounted: true,
+			want:    "fetched",
+		},
+		{
+			name:    "mounted target with content within cache duration is skipped",
+			mounted: true,
+			content: "cached",
+			want:    "cached",
+		},
+		{
+			name:         "mounted target with content after cache duration is rotated",
+			mounted:      true,
+			content:      "cached",
+			lastModified: 2 * time.Minute,
+			want:         "fetched",
+		},
+	}
+
+	s := scheme.Scheme
+	s.AddKnownTypes(schema.GroupVersion{Group: secretsstorev1.GroupVersion.Group, Version: secretsstorev1.GroupVersion.Version},
+		&secretsstorev1.SecretProviderClass{},
+		&secretsstorev1.SecretProviderClassList{},
+		&secretsstorev1.SecretProviderClassPodStatus{},
+	)
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			socketPath := t.TempDir()
+			server, err := providerfake.NewMocKCSIProviderServer(filepath.Join(socketPath, "provider1.sock"))
+			if err != nil {
+				t.Fatalf("unexpected mock provider failure: %v", err)
+			}
+			server.SetObjects(map[string]string{"secret/object1": "v1"})
+			server.SetFiles([]*v1alpha1.File{{Path: "object1", Mode: 0644, Contents: []byte("fetched")}})
+			if err := server.Start(); err != nil {
+				t.Fatalf("unexpected mock provider start failure: %v", err)
+			}
+			t.Cleanup(server.Stop)
+
+			c := fake.NewClientBuilder().WithScheme(s).WithObjects(&secretsstorev1.SecretProviderClass{
+				ObjectMeta: metav1.ObjectMeta{Name: "provider1", Namespace: "default"},
+				Spec:       secretsstorev1.SecretProviderClassSpec{Provider: "provider1", Parameters: map[string]string{"parameter1": "value1"}},
+			}).Build()
+			ns, err := newNodeServer("testnode", mount.NewFakeMounter([]mount.MountPoint{}), NewPluginClientBuilder([]string{socketPath}), c, c, mocks.NewFakeReporter(),
+				&rotationConfig{enabled: true, rotationCacheDuration: time.Minute})
+			if err != nil {
+				t.Fatalf("expected error to be nil, got: %+v", err)
+			}
+
+			target := targetPath(t)
+			if test.mounted {
+				if err := ns.mounter.Mount("tmpfs", target, "tmpfs", []string{}); err != nil {
+					t.Fatalf("unable to mount: %v", err)
+				}
+			}
+			if test.content != "" {
+				if err := os.WriteFile(filepath.Join(target, "object1"), []byte(test.content), 0600); err != nil {
+					t.Fatalf("unable to add file to target path: %v", err)
+				}
+			}
+			modTime := time.Now().Add(-test.lastModified)
+			if err := os.Chtimes(target, modTime, modTime); err != nil {
+				t.Fatalf("unable to set modification time of target path: %v", err)
+			}
+
+			_, err = ns.NodePublishVolume(context.TODO(), &csi.NodePublishVolumeRequest{
+				VolumeCapability: &csi.VolumeCapability{},
+				VolumeId:         "testvolid1",
+				TargetPath:       target,
+				VolumeContext: map[string]string{
+					"secretProviderClass": "provider1",
+					"providerName":        "provider1",
+					csiPodName:            "pod1",
+					csiPodNamespace:       "default",
+					csiPodUID:             "poduid1",
+				},
+				Readonly: true,
+			})
+			if err != nil {
+				t.Fatalf("expected error to be nil, got: %v", err)
+			}
+
+			mnts, err := ns.mounter.List()
+			if err != nil {
+				t.Fatalf("expected err to be nil, got: %v", err)
+			}
+			if len(mnts) != 1 {
+				t.Errorf("[Number of mounts] want: 1, got: %d", len(mnts))
+			}
+			got, err := os.ReadFile(filepath.Join(target, "object1"))
+			if err != nil {
+				t.Fatalf("unable to read file from target path: %v", err)
+			}
+			if string(got) != test.want {
+				t.Errorf("[Content of object1] want: %q, got: %q", test.want, string(got))
 			}
 		})
 	}
